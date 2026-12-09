@@ -26,7 +26,7 @@
     File Name  : Start-AppUpdateMaintenance.ps1
     Author     : Joel Cottrell
     Version    : 1.1.0
-    Updated    : 2026-11-06
+    Updated    : 2026-12-09
     Requires   : PowerShell 7 or later; WinGet
 
     Repository : https://github.com/joelcottrell/powershell-toolkit
@@ -44,7 +44,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$RunId = Get-Date -Format 'yyyyMMdd-HHmmss'
+$RunId = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $NoApplicableUpdateExitCode = -1978335189
 $LogRoot = Join-Path -Path $PSScriptRoot -ChildPath 'Logs\AppUpdateMaintenance'
 $LogFile = Join-Path -Path $LogRoot -ChildPath "AppUpdateMaintenance-$RunId.log"
@@ -69,7 +69,7 @@ function Write-AppUpdateLog {
 }
 
 function Get-WinGetPath {
-    $command = Get-Command winget.exe -ErrorAction SilentlyContinue
+    $command = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 
     if ($null -ne $command) {
         return $command.Source
@@ -84,6 +84,7 @@ function Invoke-WinGet {
         [string[]]$Arguments
     )
 
+    $PSNativeCommandUseErrorActionPreference = $false
     $output = & $script:WinGetPath @Arguments 2>&1
     $exitCode = $LASTEXITCODE
 
@@ -91,6 +92,13 @@ function Invoke-WinGet {
         ExitCode = $exitCode
         Output   = @($output | ForEach-Object { [string]$_ })
     }
+}
+
+function Test-WinGetPackageRow {
+    param([string[]]$Output, [string]$Id, [switch]$Pin)
+    $idPattern = [regex]::Escape($Id)
+    if ($Pin) { return [bool]($Output -match "(?i)(?:^|\s)$idPattern\s+.*\b(?:Pinning|Blocking)\s*$") }
+    return [bool]($Output -match "^.+\s+$idPattern\s+\S+")
 }
 
 function Ensure-ExcludedPackagePin {
@@ -101,42 +109,37 @@ function Ensure-ExcludedPackagePin {
 
     $installedCheck = Invoke-WinGet -Arguments @(
         'list',
-        '--id', $Id,
+        '--id', $Id, '--source', 'winget',
         '--exact',
         '--accept-source-agreements',
         '--disable-interactivity'
     )
 
-    $isInstalled = ($installedCheck.Output -join [Environment]::NewLine) -match [regex]::Escape($Id)
-
-    if (-not $isInstalled) {
-        Write-AppUpdateLog -Level 'INFO' -Message "Excluded package is not installed; no pin required: $Id"
-        return
+    # WinGet's APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND.
+    if ($installedCheck.ExitCode -eq -1978335212) { return }
+    if ($installedCheck.ExitCode -ne 0 -or -not (Test-WinGetPackageRow $installedCheck.Output $Id)) {
+        throw "Unable to verify installation state for excluded package '$Id'."
     }
 
     $pinList = Invoke-WinGet -Arguments @(
         'pin', 'list',
-        '--id', $Id,
+        '--id', $Id, '--source', 'winget',
         '--exact',
         '--accept-source-agreements',
         '--disable-interactivity'
     )
 
-    $alreadyPinned = ($pinList.Output -join [Environment]::NewLine) -match [regex]::Escape($Id)
+    $alreadyPinned = $pinList.ExitCode -eq 0 -and (Test-WinGetPackageRow $pinList.Output $Id -Pin)
 
     if ($alreadyPinned) {
         Write-AppUpdateLog -Level 'INFO' -Message "Exclusion already pinned: $Id"
         return
     }
 
-    if ($AuditOnly) {
-        Write-AppUpdateLog -Level 'AUDIT' -Message "Would add WinGet exclusion pin: $Id"
-        return
-    }
-
     $pinAdd = Invoke-WinGet -Arguments @(
         'pin', 'add',
-        '--id', $Id,
+        '--blocking',
+        '--id', $Id, '--source', 'winget',
         '--exact',
         '--accept-source-agreements',
         '--disable-interactivity'
@@ -146,7 +149,11 @@ function Ensure-ExcludedPackagePin {
         throw "Unable to add WinGet pin for '$Id'. $($pinAdd.Output -join ' ')"
     }
 
-    Write-AppUpdateLog -Level 'SUCCESS' -Message "Added WinGet exclusion pin: $Id"
+    $verified = Invoke-WinGet -Arguments @('pin', 'list', '--id', $Id, '--source', 'winget', '--exact', '--accept-source-agreements', '--disable-interactivity')
+    if ($verified.ExitCode -ne 0 -or -not (Test-WinGetPackageRow $verified.Output $Id -Pin)) {
+        throw "Could not verify the WinGet exclusion pin for '$Id'."
+    }
+    Write-AppUpdateLog -Level 'SUCCESS' -Message "Verified WinGet exclusion pin: $Id"
 }
 
 if ($PSVersionTable.PSVersion.Major -lt 7) {
@@ -165,7 +172,9 @@ if ($null -eq $config.AppUpdates) {
 
 $appConfig = $config.AppUpdates
 
-if (-not [bool]$appConfig.Enabled -and -not $AuditOnly) {
+if ($appConfig.Enabled -isnot [bool]) { throw 'AppUpdates.Enabled must be a JSON boolean.' }
+
+if (-not $appConfig.Enabled -and -not $AuditOnly) {
     Write-Host 'App Update Maintenance is disabled in configuration.'
     exit 0
 }
@@ -184,6 +193,7 @@ if ($versionResult.ExitCode -ne 0) {
 }
 
 $mode = [string]$appConfig.Mode
+if ($mode -notin 'All', 'AllowList') { throw "Unsupported AppUpdates.Mode: $mode" }
 $results = [System.Collections.Generic.List[object]]::new()
 $failed = $false
 $auditResult = $null
@@ -191,18 +201,26 @@ $auditUpdateCount = $null
 
 Write-AppUpdateLog -Level 'INFO' -Message "Run started. Mode=$mode; AuditOnly=$([bool]$AuditOnly); WinGet=$($versionResult.Output -join ' ')."
 
-foreach ($excludedId in @($appConfig.ExcludedPackages)) {
-    if ([string]::IsNullOrWhiteSpace([string]$excludedId)) {
-        continue
+if ($appConfig.Enabled -isnot [bool] -or $appConfig.IncludeUnknown -isnot [bool]) {
+    throw 'AppUpdates.Enabled and IncludeUnknown must be JSON booleans.'
+}
+$excludedPackages = @('Microsoft.PowerShell') + @($appConfig.ExcludedPackages) | Sort-Object -Unique
+if ($mode -eq 'All' -and -not $AuditOnly) {
+    foreach ($excludedId in $excludedPackages) {
+        if ([string]::IsNullOrWhiteSpace([string]$excludedId)) {
+            continue
+        }
+
+        try {
+            Ensure-ExcludedPackagePin -Id ([string]$excludedId)
+        }
+        catch {
+            $failed = $true
+            $results.Add([pscustomobject]@{ Action = 'VerifyExclusion'; PackageId = $excludedId; Error = $_.Exception.Message })
+            Write-AppUpdateLog -Level 'ERROR' -Message $_.Exception.Message
+        }
     }
 
-    try {
-        Ensure-ExcludedPackagePin -Id ([string]$excludedId)
-    }
-    catch {
-        $failed = $true
-        Write-AppUpdateLog -Level 'ERROR' -Message $_.Exception.Message
-    }
 }
 
 if ($AuditOnly) {
@@ -217,169 +235,23 @@ if ($AuditOnly) {
     foreach ($line in $auditResult.Output) {
         Write-AppUpdateLog -Level 'AUDIT' -Message $line
 
-        if ($line -match '^\s*(\d+)\s+upgrades?\s+available\.?\s*([pscustomobject]@{
-        Action   = 'Audit'
-        ExitCode = $auditResult.ExitCode
-        Output   = $auditResult.Output
-    })
-}
-elseif ($mode -eq 'All') {
-    $arguments = @(
-        'upgrade',
-        '--all',
-        '--silent',
-        '--accept-source-agreements',
-        '--accept-package-agreements',
-        '--disable-interactivity'
-    )
-
-    if ([bool]$appConfig.IncludeUnknown) {
-        $arguments += '--include-unknown'
-    }
-
-    $updateResult = Invoke-WinGet -Arguments $arguments
-
-    foreach ($line in $updateResult.Output) {
-        Write-AppUpdateLog -Level 'INFO' -Message $line
-    }
-
-    if ($updateResult.ExitCode -eq $NoApplicableUpdateExitCode) {
-        Write-AppUpdateLog -Level 'INFO' -Message 'No applicable WinGet updates were found.'
-    }
-    elseif ($updateResult.ExitCode -ne 0) {
-        $failed = $true
-        Write-AppUpdateLog -Level 'ERROR' -Message "winget upgrade --all exited with code $($updateResult.ExitCode)."
-    }
-    else {
-        Write-AppUpdateLog -Level 'SUCCESS' -Message 'WinGet upgrade-all maintenance completed.'
-    }
-
-    $results.Add([pscustomobject]@{
-        Action   = 'UpgradeAll'
-        ExitCode = $updateResult.ExitCode
-        Output   = $updateResult.Output
-    })
-}
-elseif ($mode -eq 'AllowList') {
-    foreach ($packageId in @($appConfig.Packages)) {
-        if ([string]::IsNullOrWhiteSpace([string]$packageId)) {
-            continue
-        }
-
-        if (@($appConfig.ExcludedPackages) -contains $packageId) {
-            Write-AppUpdateLog -Level 'INFO' -Message "Skipped excluded allow-list package: $packageId"
-            continue
-        }
-
-        $arguments = @(
-            'upgrade',
-            '--id', [string]$packageId,
-            '--exact',
-            '--silent',
-            '--accept-source-agreements',
-            '--accept-package-agreements',
-            '--disable-interactivity'
-        )
-
-        if ([bool]$appConfig.IncludeUnknown) {
-            $arguments += '--include-unknown'
-        }
-
-        $updateResult = Invoke-WinGet -Arguments $arguments
-
-        foreach ($line in $updateResult.Output) {
-            Write-AppUpdateLog -Level 'INFO' -Message "[$packageId] $line"
-        }
-
-        $status = 'Updated'
-
-        if ($updateResult.ExitCode -eq $NoApplicableUpdateExitCode) {
-            $status = 'Current'
-            Write-AppUpdateLog -Level 'INFO' -Message "Package '$packageId' is already current."
-        }
-        elseif ($updateResult.ExitCode -ne 0) {
-            $status = 'Failed'
-            $failed = $true
-            Write-AppUpdateLog -Level 'ERROR' -Message "Package '$packageId' exited with code $($updateResult.ExitCode)."
-        }
-        else {
-            Write-AppUpdateLog -Level 'SUCCESS' -Message "Updated package: $packageId"
-        }
-
-        $results.Add([pscustomobject]@{
-            Action    = 'UpgradePackage'
-            PackageId = [string]$packageId
-            Status    = $status
-            ExitCode  = $updateResult.ExitCode
-            Output    = $updateResult.Output
-        })
-    }
-}
-else {
-    throw "Unsupported AppUpdates.Mode '$mode'. Use All or AllowList."
-}
-
-$summary = [ordered]@{
-    ComputerName = $env:COMPUTERNAME
-    RunId        = $RunId
-    User         = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    AuditOnly    = [bool]$AuditOnly
-    Mode         = $mode
-    Failed       = $failed
-    Completed    = (Get-Date).ToString('o')
-    Results      = $results
-}
-
-$summary | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $ReportFile -Encoding UTF8
-
-Write-AppUpdateLog -Level 'INFO' -Message "Run completed. Failed=$failed; Report=$ReportFile"
-
-if ($AuditOnly -and $null -ne $auditResult) {
-    Write-Host ''
-    Write-Host 'DesktopPolicy-Guard - App Update Maintenance Audit' -ForegroundColor Cyan
-    Write-Host '--------------------------------------------------' -ForegroundColor Cyan
-    Write-Host ("WinGet Version : {0}" -f ($versionResult.Output -join ' '))
-    Write-Host ("Mode           : {0}" -f $mode)
-    Write-Host ("Updates Found  : {0}" -f $(if ($null -ne $auditUpdateCount) { $auditUpdateCount } else { 'See output below' }))
-    Write-Host ("Excluded       : {0}" -f @($appConfig.ExcludedPackages).Count)
-
-    if (@($appConfig.ExcludedPackages).Count -gt 0) {
-        Write-Host ''
-        Write-Host 'Excluded Packages:' -ForegroundColor Yellow
-
-        foreach ($excludedId in @($appConfig.ExcludedPackages)) {
-            Write-Host ("  {0}" -f $excludedId)
-        }
-    }
-
-    Write-Host ''
-    $auditResult.Output | ForEach-Object { Write-Host $_ }
-    Write-Host ''
-    Write-Host 'Audit only. No applications were changed.' -ForegroundColor Green
-    Write-Host ("Log    : {0}" -f $LogFile)
-    Write-Host ("Report : {0}" -f $ReportFile)
-}
-
-if ($failed) {
-    exit 2
-}
-
-exit 0
-) {
+        if ($line -match '^\s*(\d+)\s+upgrades?\s+available\.?\s*$') {
             $auditUpdateCount = [int]$Matches[1]
         }
     }
 
+    $failed = $auditResult.ExitCode -notin 0, $NoApplicableUpdateExitCode
     $results.Add([pscustomobject]@{
         Action   = 'Audit'
         ExitCode = $auditResult.ExitCode
         Output   = $auditResult.Output
     })
 }
-elseif ($mode -eq 'All') {
+elseif ($mode -eq 'All' -and -not $failed) {
     $arguments = @(
         'upgrade',
         '--all',
+        '--source', 'winget',
         '--silent',
         '--accept-source-agreements',
         '--accept-package-agreements',
@@ -419,7 +291,7 @@ elseif ($mode -eq 'AllowList') {
             continue
         }
 
-        if (@($appConfig.ExcludedPackages) -contains $packageId) {
+        if ($excludedPackages -contains $packageId) {
             Write-AppUpdateLog -Level 'INFO' -Message "Skipped excluded allow-list package: $packageId"
             continue
         }
@@ -467,9 +339,6 @@ elseif ($mode -eq 'AllowList') {
             Output    = $updateResult.Output
         })
     }
-}
-else {
-    throw "Unsupported AppUpdates.Mode '$mode'. Use All or AllowList."
 }
 
 $summary = [ordered]@{

@@ -1,99 +1,49 @@
-# Operational Notes
+# Deployment and rollback
 
-## Service model
+## Prepare
 
-DesktopPolicy-Guard runs as a Windows service under LocalSystem. WinSW owns the service lifecycle and launches Windows PowerShell in Session 0, so the enforcement loop does not create a visible PowerShell or Windows Terminal window in the signed-in user's desktop session.
+1. Use the reviewed feature-branch revision for both devices. Stage the project files in a directory controlled by administrators. The target must have 64-bit Windows PowerShell 5.1. If scheduling WinGet, use an elevated PowerShell 7 session under the administrator account that will run it.
+2. Export the existing `config.json` and document any custom service ID, task identity, approved clipboard directions, and existing monitors. Keep one active monitor per device after pilot acceptance. Retire older monitors through their original uninstall procedure after reviewing what they own.
+3. Use a dedicated directory directly under ProgramData. The installer validates existing directory ownership, write access and reparse points, then restricts the root to Administrators and LocalSystem. If a legacy location fails the checks, back up the config and use a new dedicated location or have the existing ACL reviewed.
+4. Review the dry run. When supplying WinSW offline, use the official WinSW 2.12.0 x64 release and pass `-WinSWSourcePath` and an independently verified `-WinSWSha256`. The pinned online download checks the asset size and verifies its hash when you supply one. [WinSW release](https://github.com/winsw/winsw/releases/tag/v2.12.0)
 
-Default service name: **Desktop Policy Guard**
+## Pilot
 
-Default service ID: **DesktopPolicyGuard**
+Run in an elevated shell only after deployment approval. Select the matching profile on each device.
 
-## User registry handling
+```powershell
+# Physical workstation
+.\Install-DesktopPolicyGuardService.ps1 -Profile PhysicalWorkstation -WhatIf
 
-A service running as LocalSystem cannot use normal HKCU to target the signed-in user. The engine therefore:
+# Windows 365 Cloud PC
+.\Install-DesktopPolicyGuardService.ps1 -Profile CloudPC -WhatIf
+```
 
-1. Reads profile registrations from HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList.
-2. Checks which matching hives are currently loaded under HKEY_USERS.
-3. Applies configured user settings directly to HKEY_USERS\SID\RelativePath.
+After the preview, run the matching command without `-WhatIf`. For the combined installer, use `Install-DesktopPolicyGuard.ps1` with the same profile. Add `-EnableAppUpdates` only if approved for the target. The standalone service installer can be used on systems without WinGet.
 
-Offline profiles are not loaded or modified.
+## Acceptance
 
-## Desktop path handling
+- Verify the service state, profile, fresh heartbeat and absence of check errors. Existing policy differences appear in `Settings`.
+- Observe two successive Edge check times about 300 seconds apart. Confirm browser policy in `edge://policy` and account sync in the Edge profile. Use the policy owner to investigate conflicts.
+- With harmless text, test Win+V independently on each device. Reconnect the RDP session and test client-to-host and host-to-client separately against approved expectations. The service reads registry indicators and does not measure real clipboard transfer.
+- Review `Logs\PolicyDrift.jsonl`, policy event metadata in status, and Application event 1100 if a transition occurred. GPO and MDM event IDs are correlation evidence. Use Resultant Set of Policy and the management console to confirm ownership.
+- If maintenance was approved, run `Test-AppUpdateMaintenance.ps1` in the task owner's session and check its report and exit status before allowing scheduled updates.
 
-For each loaded user, the engine reads Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders and resolves the Desktop known-folder value. If that cannot be resolved, it falls back to ProfilePath\Desktop.
+```powershell
+Get-Service DesktopPolicyGuard
+Get-Content 'C:\ProgramData\DesktopPolicy-Guard\Status\status.json' -Raw | ConvertFrom-Json
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='DesktopPolicyGuard'; Id=1100} -MaxEvents 10
+```
 
-A Desktop redirected to a network location may not be accessible to LocalSystem.
+## Rollback or remove
 
-## Logging
+A failed service refresh attempts to restore the previous service files and running state. If rollback itself fails, the error identifies the backup staging directory. A combined installation can leave a healthy service installed if task registration fails. Retry the task installer independently or remove both components.
 
-Enforcement log:
+Preview each removal with `-WhatIf` and use the original service ID, task identity and install directory.
 
-    C:\ProgramData\DesktopPolicy-Guard\Logs\DesktopPolicyGuard.log
+```powershell
+.\Remove-AppUpdateMaintenance.ps1 -RemoveInstalledScript -WhatIf
+.\Remove-DesktopPolicyGuardService.ps1 -RemoveInstalledFiles -WhatIf
+```
 
-Status heartbeat:
-
-    C:\ProgramData\DesktopPolicy-Guard\Status\status.json
-
-The log rotates at the configured maximum size and retains the configured number of archives.
-
-## WinSW
-
-The installer is pinned to WinSW 2.12.0 x64. The executable is downloaded from the official WinSW GitHub release at installation time unless -WinSWSourcePath is supplied.
-
-The repository intentionally does not commit executable binaries.
-
-## Upgrade behavior
-
-Re-running the installer replaces the service script and wrapper configuration but preserves an existing installed config.json.
-
-## Failure modes
-
-| Symptom | Likely cause | Resolution |
-| --- | --- | --- |
-| Service fails to install | PowerShell is not elevated | Run installer as Administrator |
-| WinSW download fails | GitHub access blocked | Supply -WinSWSourcePath |
-| User values remain unchanged | User hive is not loaded | Sign in and allow the next enforcement pass |
-| Shortcut remains | Cleanup disabled or path inaccessible | Review config.json and service log |
-| Network redirected Desktop is skipped | LocalSystem lacks network access | Use another deployment method for that path |
-| Policy changes back repeatedly | Central policy remains authoritative | Correct or exempt the central policy when possible |
-
-## Rollback
-
-Run Remove-DesktopPolicyGuardService.ps1. Add -RemoveInstalledFiles to remove the installed files as well.
-
-Removing the service does not restore prior registry values or deleted shortcuts.
-## App Update Maintenance model
-
-WinGet maintenance is deliberately not hosted inside the LocalSystem Windows service.
-
-winget.exe is delivered through App Installer and is not supported in LocalSystem context. The maintenance task therefore runs in the user context of the administrator who installs it, with highest privileges, and exits after each run.
-
-This avoids a persistent interactive PowerShell process while preserving access to the same WinGet package inventory that was validated manually.
-
-Default task path:
-
-    \DesktopPolicy-Guard\App Update Maintenance
-
-The task path is configurable. Existing Task Scheduler folders such as \IT-Automation\ can be selected during installation.
-
-### Scheduling
-
-The task runs daily, uses StartWhenAvailable, ignores duplicate starts, and has a four-hour execution limit.
-
-### Exclusions and pins
-
-In All mode, ExcludedPackages are ensured as WinGet pins before winget upgrade --all. A normal WinGet pin prevents the package from participating in upgrade-all while still allowing a deliberate targeted upgrade outside this automation.
-
-The uninstaller does not remove pins automatically.
-
-### PowerShell
-
-Microsoft.PowerShell is excluded by default because WinGet can identify a newer release while refusing an in-place upgrade when the installed and available package use different installer technologies. Remove the exclusion only after a direct upgrade path is tested successfully.
-
-### App update logs
-
-Each run writes:
-
-    C:\ProgramData\DesktopPolicy-Guard\Logs\AppUpdateMaintenance\AppUpdateMaintenance-<timestamp>.log
-    C:\ProgramData\DesktopPolicy-Guard\Logs\AppUpdateMaintenance\AppUpdateMaintenance-<timestamp>.json
-
+Remove the task first, then stop and remove the service. Config, local logs, status and WinGet pins are retained. To return to an earlier approved build, reinstall it with its backed-up configuration.

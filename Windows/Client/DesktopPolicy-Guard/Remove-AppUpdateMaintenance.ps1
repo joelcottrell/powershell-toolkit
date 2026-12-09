@@ -52,8 +52,10 @@ $ErrorActionPreference = 'Stop'
 
 $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
 
-if ($null -ne $task -and $PSCmdlet.ShouldProcess("$TaskPath$TaskName", 'Stop and unregister scheduled task')) {
+if ($null -ne $task) {
+    if (-not $PSCmdlet.ShouldProcess("$TaskPath$TaskName", 'Stop and unregister scheduled task')) { return }
     Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ((Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName).State -eq 'Running') { throw 'The maintenance run has not stopped.' }
     Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
     Write-Host "Removed task: $TaskPath$TaskName" -ForegroundColor Green
 }

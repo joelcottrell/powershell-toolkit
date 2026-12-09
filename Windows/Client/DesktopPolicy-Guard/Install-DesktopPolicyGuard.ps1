@@ -81,6 +81,12 @@ param(
     [Parameter()]
     [string]$WinSWSourcePath,
 
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')]
+    [string]$WinSWSha256,
+
+    [ValidateSet('PhysicalWorkstation', 'CloudPC')]
+    [string]$Profile,
+
     [Parameter()]
     [string]$TaskPath = '\DesktopPolicy-Guard\',
 
@@ -93,7 +99,7 @@ param(
 
     [Parameter()]
     [ValidateSet('All', 'AllowList')]
-    [string]$AppUpdateMode = 'All',
+    [string]$AppUpdateMode = 'AllowList',
 
     [Parameter()]
     [switch]$EnableAppUpdates,
@@ -159,6 +165,10 @@ if (-not [string]::IsNullOrWhiteSpace($WinSWSourcePath)) {
     $serviceParameters.WinSWSourcePath = $WinSWSourcePath
 }
 
+foreach ($parameter in @('Profile', 'WinSWSha256')) {
+    if ($PSBoundParameters.ContainsKey($parameter)) { $serviceParameters[$parameter] = $PSBoundParameters[$parameter] }
+}
+
 Write-Host '[1/2] Installing Desktop Policy Guard service...' -ForegroundColor Cyan
 & $serviceInstaller @serviceParameters
 
@@ -167,10 +177,10 @@ $appUpdateParameters = @{
     TaskPath         = $TaskPath
     TaskName         = $TaskName
     DailyAt          = $DailyAt
-    Mode             = $AppUpdateMode
     Confirm          = $false
 }
 
+if ($PSBoundParameters.ContainsKey('AppUpdateMode')) { $appUpdateParameters.Mode = $AppUpdateMode }
 if ($EnableAppUpdates) {
     $appUpdateParameters.Enable = $true
 }

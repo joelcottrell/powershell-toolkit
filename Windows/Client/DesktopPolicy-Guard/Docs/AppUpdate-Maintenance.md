@@ -1,73 +1,10 @@
 # App Update Maintenance
 
-## Purpose
+The optional task runs as the installing administrator in their interactive session. It uses PowerShell 7 and WinGet from that account, runs once per scheduled invocation and refuses overlapping scheduled instances. Verify the account can run WinGet before enabling the task. The default schedule is 03:00 local time with start-when-available behavior.
 
-App Update Maintenance is a separate, short-lived WinGet maintenance workload.
-It is intentionally not part of the continuous LocalSystem policy service.
+- `AllowList` upgrades only configured exact package IDs. Configured exclusions and `Microsoft.PowerShell` take precedence.
+- `All` targets the WinGet community source and checks its excluded packages and pins before attempting a bulk upgrade. It adds and verifies a blocking pin when needed. A gating pin, failed command or unrecognized output can make verification fail and skip the entire bulk upgrade. Review the run report and verify pins manually if the WinGet output format or language differs.
+- `IncludeUnknown` opt-in allows upgrades where WinGet cannot determine the installed version.
+- `AuditOnly` lists WinGet candidates, records the native exit code and writes a report without installing updates or changing pins. The listing can include a broader set of packages than the configured update scope.
 
-The Windows Package Manager CLI is delivered as a packaged application and is
-not supported in LocalSystem context. The updater therefore runs in the
-configured administrator's interactive user context, with highest privileges,
-on a daily schedule.
-
-Because each run exits when maintenance completes, it does not leave a
-persistent PowerShell or Windows Terminal window open.
-
-## Modes
-
-### All
-
-Runs the equivalent of:
-
-    winget upgrade --all --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
-
-Packages listed in ExcludedPackages are pinned first so WinGet excludes them
-from upgrade --all.
-
-### AllowList
-
-Only package IDs listed in Packages are targeted.
-
-## PowerShell exception
-
-Microsoft.PowerShell is excluded in the tracked example configuration. WinGet
-can report a newer PowerShell release while refusing an in-place upgrade when
-the installed and available packages use different installer technologies.
-
-Keep the package excluded until its current installation path has been
-standardized and a direct upgrade has been tested successfully.
-
-## Test first
-
-From PowerShell 7:
-
-    .\Test-AppUpdateMaintenance.ps1
-
-Audit mode does not install packages or create missing exclusion pins.
-
-## Install
-
-Example:
-
-    .\Install-AppUpdateMaintenance.ps1 -Enable -Mode All -StartNow
-
-To place the task in an existing Task Scheduler folder:
-
-    .\Install-AppUpdateMaintenance.ps1 -TaskPath '\IT-Automation\' -Enable -Mode All -StartNow
-
-## Logs
-
-Installed maintenance logs are written below:
-
-    C:\ProgramData\DesktopPolicy-Guard\Logs\AppUpdateMaintenance
-
-Each run creates a text log and a JSON report.
-
-## Important behavior
-
-- WinGet pins are not removed automatically during uninstall.
-- Excluded package IDs remain excluded from winget upgrade --all while pinned.
-- User-scoped packages are visible because the task runs in user context.
-- The task runs with highest privileges for the selected user.
-- StartWhenAvailable handles missed scheduled runs.
-- A four-hour execution limit prevents a stuck installer from running forever.
+Run `Test-AppUpdateMaintenance.ps1` after the service and maintenance scripts have been installed. Check `Logs\AppUpdateMaintenance` for the timestamped log and JSON report. A nonzero exit code signals a failed audit, failed package, or skipped unsafe bulk update. Pins belong to the maintenance account and are preserved on uninstall. [WinGet pin behavior](https://learn.microsoft.com/en-us/windows/package-manager/winget/pinning)

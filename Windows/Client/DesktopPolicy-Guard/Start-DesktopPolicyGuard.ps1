@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Continuously enforces configured Windows registry values and desktop
+    Continuously checks configured Windows registry values and handles desktop
     shortcut cleanup as a background service workload.
 
 .DESCRIPTION
     Runs behind a Windows service wrapper under LocalSystem. Each pass validates
     configured machine registry values, enumerates loaded user hives under
-    HKEY_USERS, enforces configured user registry values, removes configured
+    HKEY_USERS, checks configured user registry values, removes configured
     shortcuts, writes rotating logs, and updates a JSON status heartbeat.
 
     -RunOnce performs a single pass and exits.
@@ -34,8 +34,8 @@
 .NOTES
     File Name  : Start-DesktopPolicyGuard.ps1
     Author     : Joel Cottrell
-    Version    : 1.0.0
-    Updated    : 2026-11-05
+    Version    : 1.3.0
+    Updated    : 2026-12-09
     Requires   : Windows PowerShell 5.1 or later
 
     Repository : https://github.com/joelcottrell/powershell-toolkit
@@ -82,32 +82,22 @@ $Script:PassCorrections = 0
 $Script:PassFindings = 0
 $Script:PassErrors = 0
 $Script:LastSuccessfulPass = $null
+$Script:Settings = @()
 
 $InstallRoot = $PSScriptRoot
 $LogDirectory = Join-Path -Path $InstallRoot -ChildPath 'Logs'
-$StatusFile = Join-Path -Path $InstallRoot -ChildPath 'Status\status.json'
+$StatusFile = Join-Path -Path $InstallRoot -ChildPath $(if ($AuditOnly) { 'Status\audit-status.json' } else { 'Status\status.json' })
 $LogFile = Join-Path -Path $LogDirectory -ChildPath 'DesktopPolicyGuard.log'
 
-function Import-GuardConfiguration {
-    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-        throw "Configuration file not found: $ConfigPath"
-    }
-
-    $raw = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop
-    $configuration = $raw | ConvertFrom-Json -ErrorAction Stop
-
-    if ($null -eq $configuration.CheckIntervalSeconds) {
-        throw 'CheckIntervalSeconds is missing from config.json.'
-    }
-
-    if ([int]$configuration.CheckIntervalSeconds -lt 5) {
-        throw 'CheckIntervalSeconds must be at least 5 seconds.'
-    }
-
-    return $configuration
-}
-
-$Config = Import-GuardConfiguration
+. (Join-Path $PSScriptRoot 'GuardConfiguration.ps1')
+. (Join-Path $PSScriptRoot 'GuardDiagnostics.ps1')
+$Config = ConvertTo-GuardConfiguration (Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json)
+$EdgeClock = [Diagnostics.Stopwatch]::StartNew()
+$Script:EdgeResults = $null
+$Script:PreviousSettings = @{}
+$Script:PolicyEvents = @()
+$EventSource = 'DesktopPolicyGuard'
+$DriftFile = Join-Path $LogDirectory $(if ($AuditOnly) { 'AuditDrift.jsonl' } else { 'PolicyDrift.jsonl' })
 
 function Initialize-GuardDirectories {
     foreach ($path in @(
@@ -177,121 +167,32 @@ function Write-GuardLog {
 
 function Get-RegistryValueState {
     param(
-        [Parameter(Mandatory)]
-        [string]$Path,
-
-        [Parameter(Mandatory)]
-        [string]$Name
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Name
     )
 
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return [pscustomobject]@{
-            PathExists  = $false
-            ValueExists = $false
-            Value       = $null
-            ValueKind   = $null
-        }
+    if ($Path -match '^(?:HKLM:|Registry::HKEY_LOCAL_MACHINE)\\(.+)$') {
+        $root = [Microsoft.Win32.Registry]::LocalMachine
     }
-
-    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
-    $valueExists = $key.GetValueNames() -contains $Name
-
-    if (-not $valueExists) {
-        return [pscustomobject]@{
-            PathExists  = $true
-            ValueExists = $false
-            Value       = $null
-            ValueKind   = $null
-        }
+    elseif ($Path -match '^Registry::HKEY_USERS\\(.+)$') {
+        $root = [Microsoft.Win32.Registry]::Users
     }
-
-    return [pscustomobject]@{
-        PathExists  = $true
-        ValueExists = $true
-        Value       = $key.GetValue(
-            $Name,
-            $null,
-            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
-        )
-        ValueKind   = $key.GetValueKind($Name)
+    else {
+        throw "Unsupported registry path: $Path"
     }
-}
-
-function Set-DesiredDword {
-    param(
-        [Parameter(Mandatory)]
-        [string]$Path,
-
-        [Parameter(Mandatory)]
-        [string]$Name,
-
-        [Parameter(Mandatory)]
-        [int]$Value,
-
-        [Parameter(Mandatory)]
-        [string]$Context
-    )
-
-    try {
-        $state = Get-RegistryValueState -Path $Path -Name $Name
-
-        $requiresCorrection =
-            (-not $state.PathExists) -or
-            (-not $state.ValueExists) -or
-            ($state.ValueKind -ne [Microsoft.Win32.RegistryValueKind]::DWord) -or
-            ([int]$state.Value -ne $Value)
-
-        if (-not $requiresCorrection) {
-            return
+    $key = $root.OpenSubKey($Matches[1], $false)
+    $state = [ordered]@{ PathExists = $null -ne $key; ValueExists = $false; Value = $null; ValueKind = $null }
+    if ($null -ne $key) {
+        try {
+            $state.ValueExists = $key.GetValueNames() -contains $Name
+            if ($state.ValueExists) {
+                $state.Value = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $state.ValueKind = $key.GetValueKind($Name)
+            }
         }
-
-        $Script:PassFindings++
-
-        $previousState = if (-not $state.PathExists) {
-            'registry path missing'
-        }
-        elseif (-not $state.ValueExists) {
-            'value missing'
-        }
-        else {
-            "value '$($state.Value)' type '$($state.ValueKind)'"
-        }
-
-        if ($AuditOnly) {
-            Write-GuardLog -Level 'AUDIT' -Message "[$Context] $Path\$Name is $previousState; desired REG_DWORD=$Value."
-            return
-        }
-
-        if (-not (Test-Path -LiteralPath $Path)) {
-            New-Item -Path $Path -Force -ErrorAction Stop | Out-Null
-        }
-
-        New-ItemProperty `
-            -LiteralPath $Path `
-            -Name $Name `
-            -PropertyType DWord `
-            -Value $Value `
-            -Force `
-            -ErrorAction Stop |
-            Out-Null
-
-        $verified = Get-RegistryValueState -Path $Path -Name $Name
-
-        if (
-            (-not $verified.ValueExists) -or
-            ($verified.ValueKind -ne [Microsoft.Win32.RegistryValueKind]::DWord) -or
-            ([int]$verified.Value -ne $Value)
-        ) {
-            throw 'Post-write verification failed.'
-        }
-
-        $Script:PassCorrections++
-        Write-GuardLog -Level 'SUCCESS' -Message "[$Context] Corrected $Path\$Name to REG_DWORD=$Value."
+        finally { $key.Dispose() }
     }
-    catch {
-        $Script:PassErrors++
-        Write-GuardLog -Level 'ERROR' -Message "[$Context] Failed to enforce $Path\$Name. $($_.Exception.Message)"
-    }
+    [pscustomobject]$state
 }
 
 function Get-LoadedUserProfiles {
@@ -311,7 +212,7 @@ function Get-LoadedUserProfiles {
             continue
         }
 
-        $profilePath = (Get-ItemProperty -LiteralPath $profileKey.PSPath -Name 'ProfileImagePath' -ErrorAction SilentlyContinue).ProfileImagePath
+        $profilePath = $profileKey.GetValue('ProfileImagePath', $null)
 
         if ([string]::IsNullOrWhiteSpace($profilePath)) {
             continue
@@ -496,77 +397,86 @@ function Remove-ConfiguredShortcut {
 }
 
 function Invoke-ShortcutCleanup {
-    param(
-        [Parameter(Mandatory)]
-        [object[]]$LoadedProfiles
-    )
+    param([AllowEmptyCollection()][object[]]$LoadedProfiles)
 
-    if (-not [bool]$Config.RemoveShortcuts) {
-        return
+    if (-not $Config.RemoveShortcuts) { return }
+    $publicDesktop = Join-Path $env:PUBLIC 'Desktop'
+    $names = @($Config.ShortcutNames | Where-Object { $_ -match '^[^\\/:*?"<>|]+\.lnk$' })
+    $public = Get-Item -LiteralPath $publicDesktop -Force -ErrorAction SilentlyContinue
+    if ($null -ne $public -and -not ($public.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        foreach ($name in $names) {
+            Remove-ConfiguredShortcut -ShortcutPath (Join-Path $publicDesktop $name) -Context 'Public Desktop'
+        }
     }
-
-    $publicDesktop = Join-Path -Path $env:PUBLIC -ChildPath 'Desktop'
-
-    foreach ($shortcutName in $Config.ShortcutNames) {
-        Remove-ConfiguredShortcut `
-            -ShortcutPath (Join-Path -Path $publicDesktop -ChildPath $shortcutName) `
-            -Context 'Public Desktop'
-    }
-
+    if (-not $AuditOnly) { return }
     foreach ($profile in $LoadedProfiles) {
         $desktopPath = Get-UserDesktopPath -SID $profile.SID -ProfilePath $profile.ProfilePath
-
-        foreach ($shortcutName in $Config.ShortcutNames) {
-            Remove-ConfiguredShortcut `
-                -ShortcutPath (Join-Path -Path $desktopPath -ChildPath $shortcutName) `
-                -Context "User $($profile.SID)"
+        foreach ($name in $names) {
+            Remove-ConfiguredShortcut -ShortcutPath (Join-Path $desktopPath $name) -Context "User $($profile.SID)"
         }
     }
 }
 
 function Invoke-RegistryEnforcement {
-    param(
-        [Parameter(Mandatory)]
-        [object[]]$LoadedProfiles
-    )
+    param([AllowEmptyCollection()][object[]]$LoadedProfiles)
 
-    foreach ($entry in $Config.MachineRegistry) {
-        if ([string]$entry.Type -ine 'DWord') {
-            $Script:PassErrors++
-            Write-GuardLog -Level 'ERROR' -Message "Unsupported machine registry type '$($entry.Type)' for $($entry.Path)\$($entry.Name)."
-            continue
+    $edgeDue = $null -eq $Script:EdgeResults -or $EdgeClock.Elapsed.TotalSeconds -ge 300
+    if ($edgeDue) {
+        $EdgeClock.Restart()
+        $Script:EdgeResults = @(Get-GuardSettings $Config $LoadedProfiles -Edge |
+            ForEach-Object { Get-GuardSettingResult $_ })
+    }
+    $localResults = @(Get-GuardSettings $Config $LoadedProfiles |
+        ForEach-Object {
+            Get-GuardSettingResult $_ -Repair:($Config.RestoreLocalClipboardHistory -and -not $AuditOnly)
+        })
+    $Script:Settings = @($Script:EdgeResults) + @($localResults)
+    $evaluated = $localResults
+    if ($edgeDue) {
+        $evaluated += $Script:EdgeResults
+    }
+    $changed = [Collections.Generic.List[object]]::new()
+    foreach ($result in $evaluated) {
+        switch ($result.Status) {
+            'Error' { $Script:PassErrors++ }
+            'Remediated' { $Script:PassCorrections++; $Script:PassFindings++ }
+            { $_ -in 'Drift', 'PolicyConflict', 'PolicyRestricted' } { $Script:PassFindings++ }
         }
 
-        Set-DesiredDword `
-            -Path ([string]$entry.Path) `
-            -Name ([string]$entry.Name) `
-            -Value ([int]$entry.Value) `
-            -Context 'Machine'
+        $key = "$($result.Path)|$($result.Name)"
+        $previous = $Script:PreviousSettings[$key]
+        $signature = ConvertTo-Json -InputObject @($result.Status, $result.Type, $result.Observed, $result.Desired) -Compress
+        if ($result.Status -eq 'Remediated' -or ($previous -ne $signature -and
+            ($null -ne $previous -or $result.Status -in 'Drift', 'PolicyConflict', 'PolicyRestricted', 'Error'))) {
+            $changed.Add($result)
+        }
+        $Script:PreviousSettings[$key] = $signature
+    }
+    if ($changed.Count -eq 0) {
+        return
     }
 
-    foreach ($profile in $LoadedProfiles) {
-        foreach ($entry in $Config.UserRegistry) {
-            if ([string]$entry.Type -ine 'DWord') {
-                $Script:PassErrors++
-                Write-GuardLog -Level 'ERROR' -Message "Unsupported user registry type '$($entry.Type)' for $($entry.RelativePath)\$($entry.Name)."
-                continue
-            }
-
-            $path = "Registry::HKEY_USERS\$($profile.SID)\$($entry.RelativePath)"
-
-            Set-DesiredDword `
-                -Path $path `
-                -Name ([string]$entry.Name) `
-                -Value ([int]$entry.Value) `
-                -Context "User $($profile.SID)"
-        }
+    $Script:PolicyEvents = @(Get-GuardPolicyEvents)
+    if ((Test-Path -LiteralPath $DriftFile) -and (Get-Item -LiteralPath $DriftFile).Length -ge 5MB) {
+        Move-Item -LiteralPath $DriftFile -Destination "$DriftFile.previous" -Force
+    }
+    foreach ($result in $changed) {
+        $result | ConvertTo-Json -Depth 6 -Compress | Add-Content -LiteralPath $DriftFile -Encoding UTF8
+    }
+    $message = ($changed | ForEach-Object { "$($_.Scope) $($_.Name) $($_.Status)" }) -join [Environment]::NewLine
+    if ($AuditOnly) { return }
+    try {
+        Write-EventLog -LogName Application -Source $EventSource -EventId 1100 -EntryType Information -Message $message.Substring(0, [Math]::Min($message.Length, 16000))
+    }
+    catch {
+        Write-GuardLog -Level 'WARNING' -Message "Application event could not be written: $($_.Exception.Message)"
     }
 }
 
 function Write-StatusFile {
     param(
         [Parameter(Mandatory)]
-        [object[]]$LoadedProfiles,
+        [AllowEmptyCollection()][object[]]$LoadedProfiles,
 
         [Parameter(Mandatory)]
         [datetime]$PassStarted,
@@ -597,7 +507,11 @@ function Write-StatusFile {
         Corrections        = $Script:PassCorrections
         Errors             = $Script:PassErrors
         CheckInterval      = [int]$Config.CheckIntervalSeconds
-        Version            = '1.0.0'
+        Version            = '1.3.0'
+        Profile            = $Config.Profile
+        EdgeIntervalSeconds = 300
+        Settings           = $Script:Settings
+        PolicyEvents       = $Script:PolicyEvents
     }
 
     $statusDirectory = Split-Path -Path $StatusFile -Parent
@@ -606,9 +520,7 @@ function Write-StatusFile {
         New-Item -Path $statusDirectory -ItemType Directory -Force | Out-Null
     }
 
-    $temporaryStatus = "$StatusFile.tmp"
-    $status | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temporaryStatus -Encoding UTF8
-    Move-Item -LiteralPath $temporaryStatus -Destination $StatusFile -Force
+    Write-GuardJson -Path $StatusFile -Value $status
 }
 
 function Invoke-EnforcementPass {
@@ -638,6 +550,7 @@ function Invoke-EnforcementPass {
             -PassCompleted $passCompleted
     }
     catch {
+        $Script:PassErrors++
         Write-GuardLog -Level 'ERROR' -Message "Failed to update status file. $($_.Exception.Message)"
     }
 
@@ -653,15 +566,19 @@ Initialize-GuardDirectories
 
 Write-GuardLog `
     -Level 'INFO' `
-    -Message "Desktop Policy Guard started. Version=1.0.0; AuditOnly=$([bool]$AuditOnly); RunOnce=$([bool]$RunOnce); Interval=$($Config.CheckIntervalSeconds)s."
+    -Message "Desktop Policy Guard started. Version=1.3.0; AuditOnly=$([bool]$AuditOnly); RunOnce=$([bool]$RunOnce); Interval=$($Config.CheckIntervalSeconds)s."
 
 do {
+    $passClock = [Diagnostics.Stopwatch]::StartNew()
     Invoke-EnforcementPass
 
     if (-not $RunOnce) {
-        Start-Sleep -Seconds ([int]$Config.CheckIntervalSeconds)
+        $remaining = [Math]::Min($Config.CheckIntervalSeconds - $passClock.Elapsed.TotalSeconds, 300 - $EdgeClock.Elapsed.TotalSeconds)
+        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($remaining * 1000)) }
     }
 }
 while (-not $RunOnce)
 
 Write-GuardLog -Level 'INFO' -Message 'Desktop Policy Guard completed.'
+
+if ($RunOnce -and $Script:PassErrors -gt 0) { exit 2 }

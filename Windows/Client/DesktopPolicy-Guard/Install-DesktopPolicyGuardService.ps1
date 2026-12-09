@@ -39,8 +39,8 @@
 .NOTES
     File Name  : Install-DesktopPolicyGuardService.ps1
     Author     : Joel Cottrell
-    Version    : 1.1.0
-    Updated    : 2026-11-06
+    Version    : 1.3.0
+    Updated    : 2026-12-09
     Requires   : Windows PowerShell 5.1 or later; local administrator
 
     Repository : https://github.com/joelcottrell/powershell-toolkit
@@ -68,476 +68,192 @@
 
 #>
 
+
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [Parameter()]
     [string]$InstallDirectory = 'C:\ProgramData\DesktopPolicy-Guard',
-
-    [Parameter()]
-    [ValidatePattern('^[A-Za-z0-9_.-]+
-
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-
-$WinSWVersion = '2.12.0'
-$WinSWDownloadUrl = 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe'
-$ExpectedWinSWSize = 18243033
-
-$SourceServiceScript = Join-Path -Path $PSScriptRoot -ChildPath 'Start-DesktopPolicyGuard.ps1'
-$SourceConfig = Join-Path -Path $PSScriptRoot -ChildPath 'Config\config.example.json'
-$BundledWinSW = Join-Path -Path $PSScriptRoot -ChildPath 'WinSW-x64.exe'
-
-$InstalledServiceScript = Join-Path -Path $InstallDirectory -ChildPath 'Start-DesktopPolicyGuard.ps1'
-$InstalledConfig = Join-Path -Path $InstallDirectory -ChildPath 'config.json'
-$WrapperPath = Join-Path -Path $InstallDirectory -ChildPath "$ServiceId.exe"
-$WrapperConfigPath = Join-Path -Path $InstallDirectory -ChildPath "$ServiceId.xml"
-$StatusFile = Join-Path -Path $InstallDirectory -ChildPath 'Status\status.json'
-
-function Test-IsAdministrator {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
-function Write-InstallStatus {
-    param(
-        [Parameter(Mandatory)]
-        [ValidateSet('Info', 'Success', 'Warning')]
-        [string]$Type,
-
-        [Parameter(Mandatory)]
-        [string]$Message
-    )
-
-    $color = switch ($Type) {
-        'Success' { 'Green' }
-        'Warning' { 'Yellow' }
-        default   { 'Cyan' }
-    }
-
-    Write-Host "[$Type] $Message" -ForegroundColor $color
-}
-
-function Stop-AndRemoveExistingService {
-    $existing = Get-Service -Name $ServiceId -ErrorAction SilentlyContinue
-
-    if ($null -eq $existing) {
-        return
-    }
-
-    Write-InstallStatus -Type 'Warning' -Message "Existing service detected: $ServiceName"
-
-    if ($existing.Status -ne 'Stopped') {
-        Stop-Service -Name $ServiceId -Force -ErrorAction Stop
-        $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
-    }
-
-    if (Test-Path -LiteralPath $WrapperPath) {
-        & $WrapperPath uninstall 2>&1 | ForEach-Object { Write-Host $_ }
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "WinSW failed to uninstall the existing service. Exit code: $LASTEXITCODE"
-        }
-    }
-    else {
-        & sc.exe delete $ServiceId | Out-Null
-    }
-
-    for ($i = 0; $i -lt 20; $i++) {
-        if ($null -eq (Get-Service -Name $ServiceId -ErrorAction SilentlyContinue)) {
-            break
-        }
-
-        Start-Sleep -Seconds 1
-    }
-
-    if ($null -ne (Get-Service -Name $ServiceId -ErrorAction SilentlyContinue)) {
-        throw "Existing service '$ServiceId' could not be removed."
-    }
-}
-
-function Get-WinSWBinary {
-    param(
-        [Parameter(Mandatory)]
-        [string]$Destination
-    )
-
-    $selectedSource = $null
-
-    if (-not [string]::IsNullOrWhiteSpace($WinSWSourcePath)) {
-        if (-not (Test-Path -LiteralPath $WinSWSourcePath -PathType Leaf)) {
-            throw "WinSWSourcePath does not exist: $WinSWSourcePath"
-        }
-
-        $selectedSource = $WinSWSourcePath
-        Write-InstallStatus -Type 'Info' -Message 'Using WinSW supplied with -WinSWSourcePath.'
-    }
-    elseif (Test-Path -LiteralPath $BundledWinSW -PathType Leaf) {
-        $selectedSource = $BundledWinSW
-        Write-InstallStatus -Type 'Info' -Message 'Using WinSW-x64.exe from the package directory.'
-    }
-
-    if ($null -ne $selectedSource) {
-        Copy-Item -LiteralPath $selectedSource -Destination $Destination -Force
-    }
-    else {
-        Write-InstallStatus -Type 'Info' -Message "Downloading WinSW $WinSWVersion x64 from the official WinSW GitHub release."
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-        Invoke-WebRequest `
-            -Uri $WinSWDownloadUrl `
-            -OutFile $Destination `
-            -UseBasicParsing `
-            -ErrorAction Stop
-    }
-
-    $downloadedFile = Get-Item -LiteralPath $Destination -ErrorAction Stop
-
-    if ($downloadedFile.Length -ne $ExpectedWinSWSize) {
-        Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-        throw "WinSW binary size validation failed. Expected $ExpectedWinSWSize bytes but received $($downloadedFile.Length) bytes."
-    }
-
-    Unblock-File -LiteralPath $Destination -ErrorAction SilentlyContinue
-    Write-InstallStatus -Type 'Success' -Message "WinSW $WinSWVersion staged successfully."
-}
-
-if (-not (Test-IsAdministrator)) {
-    throw 'Run this installer from an elevated Windows PowerShell session.'
-}
-
-foreach ($requiredFile in @($SourceServiceScript, $SourceConfig)) {
-    if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
-        throw "Required package file not found: $requiredFile"
-    }
-}
-
-Write-InstallStatus -Type 'Info' -Message 'Beginning Desktop Policy Guard service installation.'
-
-if (-not $PSCmdlet.ShouldProcess($InstallDirectory, "Install and start the '$ServiceName' Windows service")) {
-    return
-}
-
-New-Item -Path $InstallDirectory -ItemType Directory -Force | Out-Null
-New-Item -Path (Join-Path -Path $InstallDirectory -ChildPath 'Logs') -ItemType Directory -Force | Out-Null
-New-Item -Path (Join-Path -Path $InstallDirectory -ChildPath 'Status') -ItemType Directory -Force | Out-Null
-
-Stop-AndRemoveExistingService
-
-Copy-Item -LiteralPath $SourceServiceScript -Destination $InstalledServiceScript -Force
-
-if (-not (Test-Path -LiteralPath $InstalledConfig -PathType Leaf)) {
-    Copy-Item -LiteralPath $SourceConfig -Destination $InstalledConfig -Force
-    Write-InstallStatus -Type 'Success' -Message "Created initial configuration: $InstalledConfig"
-}
-else {
-    Write-InstallStatus -Type 'Info' -Message "Preserving existing configuration: $InstalledConfig"
-}
-
-Unblock-File -LiteralPath $InstalledServiceScript -ErrorAction SilentlyContinue
-Get-WinSWBinary -Destination $WrapperPath
-
-$wrapperXml = @"
-<service>
-  <id>$ServiceId</id>
-  <name>$ServiceName</name>
-  <description>Continuously enforces configured Windows policy values and desktop shortcut settings without an interactive PowerShell window.</description>
-  <executable>%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe</executable>
-  <arguments>-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%BASE%\Start-DesktopPolicyGuard.ps1" -ConfigPath "%BASE%\config.json"</arguments>
-  <workingdirectory>%BASE%</workingdirectory>
-  <startmode>Automatic</startmode>
-  <delayedAutoStart>true</delayedAutoStart>
-  <serviceaccount>
-    <username>LocalSystem</username>
-  </serviceaccount>
-  <onfailure action="restart" delay="10 sec"/>
-  <resetfailure>1 hour</resetfailure>
-  <log mode="roll"></log>
-</service>
-"@
-
-Set-Content -LiteralPath $WrapperConfigPath -Value $wrapperXml -Encoding UTF8
-
-Write-InstallStatus -Type 'Info' -Message "Installing Windows service '$ServiceName'."
-& $WrapperPath install 2>&1 | ForEach-Object { Write-Host $_ }
-
-if ($LASTEXITCODE -ne 0) {
-    throw "WinSW service installation failed. Exit code: $LASTEXITCODE"
-}
-
-& $WrapperPath start 2>&1 | ForEach-Object { Write-Host $_ }
-
-if ($LASTEXITCODE -ne 0) {
-    throw "WinSW failed to start the service. Exit code: $LASTEXITCODE"
-}
-
-$serviceReady = $false
-
-for ($i = 0; $i -lt 30; $i++) {
-    $service = Get-Service -Name $ServiceId -ErrorAction SilentlyContinue
-
-    if ($null -ne $service -and $service.Status -eq 'Running' -and (Test-Path -LiteralPath $StatusFile -PathType Leaf)) {
-        $serviceReady = $true
-        break
-    }
-
-    Start-Sleep -Seconds 1
-}
-
-if (-not $serviceReady) {
-    throw 'The service was installed but did not reach a validated running state.'
-}
-
-$status = Get-Content -LiteralPath $StatusFile -Raw | ConvertFrom-Json
-
-Write-InstallStatus -Type 'Success' -Message 'Service is running and produced a status heartbeat.'
-Write-Host ("Service              : {0}" -f $ServiceName)
-Write-Host ("Service ID           : {0}" -f $ServiceId)
-Write-Host ("Run As               : LocalSystem")
-Write-Host ("Install Directory    : {0}" -f $InstallDirectory)
-Write-Host ("Last Pass            : {0}" -f $status.PassCompleted)
-Write-Host ("Last Successful Pass : {0}" -f $status.LastSuccessfulPass)
-Write-Host ("Loaded Users         : {0}" -f $status.LoadedUserCount)
-Write-Host ("Findings             : {0}" -f $status.Findings)
-Write-Host ("Corrections          : {0}" -f $status.Corrections)
-Write-Host ("Errors               : {0}" -f $status.Errors)
-Write-InstallStatus -Type 'Success' -Message 'Desktop Policy Guard service installation is complete.'
-)]
+    [ValidatePattern('^[A-Za-z0-9_.-]+$')]
     [string]$ServiceId = 'DesktopPolicyGuard',
-
-    [Parameter()]
     [ValidateNotNullOrEmpty()]
     [string]$ServiceName = 'Desktop Policy Guard',
-
-    [Parameter()]
-    [string]$WinSWSourcePath
+    [string]$WinSWSourcePath,
+    [ValidatePattern('^[0-9A-Fa-f]{64}$')]
+    [string]$WinSWSha256,
+    [ValidateSet('PhysicalWorkstation', 'CloudPC')]
+    [string]$Profile
 )
-
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'GuardConfiguration.ps1')
 
-$ServiceId = 'DesktopPolicyGuard'
-$ServiceName = 'Desktop Policy Guard'
-$WinSWVersion = '2.12.0'
-$WinSWDownloadUrl = 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe'
-$ExpectedWinSWSize = 18243033
-
-$SourceServiceScript = Join-Path -Path $PSScriptRoot -ChildPath 'Start-DesktopPolicyGuard.ps1'
-$SourceConfig = Join-Path -Path $PSScriptRoot -ChildPath 'Config\config.example.json'
-$BundledWinSW = Join-Path -Path $PSScriptRoot -ChildPath 'WinSW-x64.exe'
-
-$InstalledServiceScript = Join-Path -Path $InstallDirectory -ChildPath 'Start-DesktopPolicyGuard.ps1'
-$InstalledConfig = Join-Path -Path $InstallDirectory -ChildPath 'config.json'
-$WrapperPath = Join-Path -Path $InstallDirectory -ChildPath "$ServiceId.exe"
-$WrapperConfigPath = Join-Path -Path $InstallDirectory -ChildPath "$ServiceId.xml"
-$StatusFile = Join-Path -Path $InstallDirectory -ChildPath 'Status\status.json'
-
-function Test-IsAdministrator {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
-    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$InstallDirectory = [IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\')
+if ((Split-Path -Parent $InstallDirectory) -ine $env:ProgramData.TrimEnd('\')) {
+    throw 'Use a dedicated installation directory directly under ProgramData.'
 }
-
-function Write-InstallStatus {
-    param(
-        [Parameter(Mandatory)]
-        [ValidateSet('Info', 'Success', 'Warning')]
-        [string]$Type,
-
-        [Parameter(Mandatory)]
-        [string]$Message
-    )
-
-    $color = switch ($Type) {
-        'Success' { 'Green' }
-        'Warning' { 'Yellow' }
-        default   { 'Cyan' }
-    }
-
-    Write-Host "[$Type] $Message" -ForegroundColor $color
-}
-
-function Stop-AndRemoveExistingService {
-    $existing = Get-Service -Name $ServiceId -ErrorAction SilentlyContinue
-
-    if ($null -eq $existing) {
-        return
-    }
-
-    Write-InstallStatus -Type 'Warning' -Message "Existing service detected: $ServiceName"
-
-    if ($existing.Status -ne 'Stopped') {
-        Stop-Service -Name $ServiceId -Force -ErrorAction Stop
-        $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
-    }
-
-    if (Test-Path -LiteralPath $WrapperPath) {
-        & $WrapperPath uninstall 2>&1 | ForEach-Object { Write-Host $_ }
-
-        if ($LASTEXITCODE -ne 0) {
-            throw "WinSW failed to uninstall the existing service. Exit code: $LASTEXITCODE"
-        }
-    }
-    else {
-        & sc.exe delete $ServiceId | Out-Null
-    }
-
-    for ($i = 0; $i -lt 20; $i++) {
-        if ($null -eq (Get-Service -Name $ServiceId -ErrorAction SilentlyContinue)) {
-            break
-        }
-
-        Start-Sleep -Seconds 1
-    }
-
-    if ($null -ne (Get-Service -Name $ServiceId -ErrorAction SilentlyContinue)) {
-        throw "Existing service '$ServiceId' could not be removed."
-    }
-}
-
-function Get-WinSWBinary {
-    param(
-        [Parameter(Mandatory)]
-        [string]$Destination
-    )
-
-    $selectedSource = $null
-
-    if (-not [string]::IsNullOrWhiteSpace($WinSWSourcePath)) {
-        if (-not (Test-Path -LiteralPath $WinSWSourcePath -PathType Leaf)) {
-            throw "WinSWSourcePath does not exist: $WinSWSourcePath"
-        }
-
-        $selectedSource = $WinSWSourcePath
-        Write-InstallStatus -Type 'Info' -Message 'Using WinSW supplied with -WinSWSourcePath.'
-    }
-    elseif (Test-Path -LiteralPath $BundledWinSW -PathType Leaf) {
-        $selectedSource = $BundledWinSW
-        Write-InstallStatus -Type 'Info' -Message 'Using WinSW-x64.exe from the package directory.'
-    }
-
-    if ($null -ne $selectedSource) {
-        Copy-Item -LiteralPath $selectedSource -Destination $Destination -Force
-    }
-    else {
-        Write-InstallStatus -Type 'Info' -Message "Downloading WinSW $WinSWVersion x64 from the official WinSW GitHub release."
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-        Invoke-WebRequest `
-            -Uri $WinSWDownloadUrl `
-            -OutFile $Destination `
-            -UseBasicParsing `
-            -ErrorAction Stop
-    }
-
-    $downloadedFile = Get-Item -LiteralPath $Destination -ErrorAction Stop
-
-    if ($downloadedFile.Length -ne $ExpectedWinSWSize) {
-        Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-        throw "WinSW binary size validation failed. Expected $ExpectedWinSWSize bytes but received $($downloadedFile.Length) bytes."
-    }
-
-    Unblock-File -LiteralPath $Destination -ErrorAction SilentlyContinue
-    Write-InstallStatus -Type 'Success' -Message "WinSW $WinSWVersion staged successfully."
-}
-
-if (-not (Test-IsAdministrator)) {
-    throw 'Run this installer from an elevated Windows PowerShell session.'
-}
-
-foreach ($requiredFile in @($SourceServiceScript, $SourceConfig)) {
-    if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
-        throw "Required package file not found: $requiredFile"
-    }
-}
-
-Write-InstallStatus -Type 'Info' -Message 'Beginning Desktop Policy Guard service installation.'
-
-if (-not $PSCmdlet.ShouldProcess($InstallDirectory, "Install and start the '$ServiceName' Windows service")) {
+$wrapper = Join-Path $InstallDirectory "$ServiceId.exe"
+$configPath = Join-Path $InstallDirectory 'config.json'
+$statusFile = Join-Path $InstallDirectory 'Status\status.json'
+if (-not $PSCmdlet.ShouldProcess($InstallDirectory, "Install or refresh Windows service $ServiceId")) {
     return
 }
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole('Administrator')) {
+    throw 'Run from an elevated PowerShell session.'
+}
+$existing = Get-CimInstance Win32_Service -Filter "Name='$ServiceId'"
+if ($null -ne $existing -and $existing.PathName.Trim('"') -ine $wrapper) {
+    throw "Service '$ServiceId' already points to another executable."
+}
 
-New-Item -Path $InstallDirectory -ItemType Directory -Force | Out-Null
-New-Item -Path (Join-Path -Path $InstallDirectory -ChildPath 'Logs') -ItemType Directory -Force | Out-Null
-New-Item -Path (Join-Path -Path $InstallDirectory -ChildPath 'Status') -ItemType Directory -Force | Out-Null
-
-Stop-AndRemoveExistingService
-
-Copy-Item -LiteralPath $SourceServiceScript -Destination $InstalledServiceScript -Force
-
-if (-not (Test-Path -LiteralPath $InstalledConfig -PathType Leaf)) {
-    Copy-Item -LiteralPath $SourceConfig -Destination $InstalledConfig -Force
-    Write-InstallStatus -Type 'Success' -Message "Created initial configuration: $InstalledConfig"
+$admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$trusted = @($admins.Value, $system.Value, $identity.User.Value)
+if (Test-Path -LiteralPath $InstallDirectory) {
+    $directory = Get-Item -LiteralPath $InstallDirectory -Force
+    if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The installation path must be a regular directory.'
+    }
+    foreach ($item in (@($directory) + @(Get-ChildItem -LiteralPath $InstallDirectory -Force -Recurse))) {
+        $acl = Get-Acl -LiteralPath $item.FullName
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+            throw "Untrusted owner or reparse point at $($item.FullName)."
+        }
+        $writeRights = [Security.AccessControl.FileSystemRights]'Write,ChangePermissions,TakeOwnership,Delete,DeleteSubdirectoriesAndFiles'
+        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ($rule.FileSystemRights -band $writeRights)) {
+                throw "Untrusted write permissions at $($item.FullName)."
+            }
+        }
+    }
 }
 else {
-    Write-InstallStatus -Type 'Info' -Message "Preserving existing configuration: $InstalledConfig"
+    New-Item -Path $InstallDirectory -ItemType Directory | Out-Null
 }
+$secureAcl = [Security.AccessControl.DirectorySecurity]::new()
+$secureAcl.SetAccessRuleProtection($true, $false)
+$secureAcl.SetOwner($admins)
+foreach ($principal in @($admins, $system)) {
+    $secureAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $principal, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+}
+Set-Acl -LiteralPath $InstallDirectory -AclObject $secureAcl
 
-Unblock-File -LiteralPath $InstalledServiceScript -ErrorAction SilentlyContinue
-Get-WinSWBinary -Destination $WrapperPath
-
-$wrapperXml = @"
+$configSource = if ([IO.File]::Exists($configPath)) { $configPath } else { Join-Path $PSScriptRoot 'Config\config.example.json' }
+$config = ConvertTo-GuardConfiguration (Get-Content -LiteralPath $configSource -Raw | ConvertFrom-Json)
+if ($PSBoundParameters.ContainsKey('Profile')) { $config.Profile = $Profile }
+$stage = Join-Path $InstallDirectory ('.stage-' + [guid]::NewGuid().ToString('N'))
+New-Item -Path $stage -ItemType Directory | Out-Null
+$wasRunning = $null -ne $existing -and $existing.State -eq 'Running'
+$installAttempted = $false
+$changes = [Collections.Generic.List[object]]::new()
+try {
+    $scripts = @('Start-DesktopPolicyGuard.ps1', 'GuardConfiguration.ps1', 'GuardDiagnostics.ps1')
+    foreach ($name in $scripts) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
+    }
+    $stagedWrapper = Join-Path $stage "$ServiceId.exe"
+    if ($WinSWSourcePath) {
+        if (-not $WinSWSha256) { throw 'Provide the independently verified SHA-256 for the supplied WinSW binary.' }
+        Copy-Item -LiteralPath $WinSWSourcePath -Destination $stagedWrapper
+    }
+    else {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe' -OutFile $stagedWrapper -UseBasicParsing
+    }
+    if ((Get-Item -LiteralPath $stagedWrapper).Length -ne 18243033 -or
+        ($WinSWSha256 -and (Get-FileHash -LiteralPath $stagedWrapper -Algorithm SHA256).Hash -ne $WinSWSha256)) {
+        throw 'WinSW 2.12.0 x64 validation failed.'
+    }
+    $displayName = [Security.SecurityElement]::Escape($ServiceName)
+    @"
 <service>
   <id>$ServiceId</id>
-  <name>$ServiceName</name>
-  <description>Continuously enforces configured Windows policy values and desktop shortcut settings without an interactive PowerShell window.</description>
+  <name>$displayName</name>
+  <description>Checks Windows desktop policy and records configuration drift.</description>
   <executable>%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe</executable>
-  <arguments>-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%BASE%\Start-DesktopPolicyGuard.ps1" -ConfigPath "%BASE%\config.json"</arguments>
+  <arguments>-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%BASE%\Start-DesktopPolicyGuard.ps1"</arguments>
   <workingdirectory>%BASE%</workingdirectory>
   <startmode>Automatic</startmode>
   <delayedAutoStart>true</delayedAutoStart>
-  <serviceaccount>
-    <username>LocalSystem</username>
-  </serviceaccount>
   <onfailure action="restart" delay="10 sec"/>
   <resetfailure>1 hour</resetfailure>
-  <log mode="roll"></log>
+  <log mode="roll"/>
 </service>
-"@
-
-Set-Content -LiteralPath $WrapperConfigPath -Value $wrapperXml -Encoding UTF8
-
-Write-InstallStatus -Type 'Info' -Message "Installing Windows service '$ServiceName'."
-& $WrapperPath install 2>&1 | ForEach-Object { Write-Host $_ }
-
-if ($LASTEXITCODE -ne 0) {
-    throw "WinSW service installation failed. Exit code: $LASTEXITCODE"
-}
-
-& $WrapperPath start 2>&1 | ForEach-Object { Write-Host $_ }
-
-if ($LASTEXITCODE -ne 0) {
-    throw "WinSW failed to start the service. Exit code: $LASTEXITCODE"
-}
-
-$serviceReady = $false
-
-for ($i = 0; $i -lt 30; $i++) {
-    $service = Get-Service -Name $ServiceId -ErrorAction SilentlyContinue
-
-    if ($null -ne $service -and $service.Status -eq 'Running' -and (Test-Path -LiteralPath $StatusFile -PathType Leaf)) {
-        $serviceReady = $true
-        break
+"@ | Set-Content -LiteralPath (Join-Path $stage "$ServiceId.xml") -Encoding UTF8
+    Write-GuardJson -Path (Join-Path $stage 'config.json') -Value $config
+    if (-not [Diagnostics.EventLog]::SourceExists('DesktopPolicyGuard')) {
+        [Diagnostics.EventLog]::CreateEventSource('DesktopPolicyGuard', 'Application')
     }
-
-    Start-Sleep -Seconds 1
+    if ($null -ne $existing -and $existing.State -ne 'Stopped') {
+        Stop-Service -Name $ServiceId
+        (Get-Service -Name $ServiceId).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }
+    foreach ($name in ($scripts + @("$ServiceId.exe", "$ServiceId.xml", 'config.json'))) {
+        $target = Join-Path $InstallDirectory $name
+        $backup = Join-Path $stage "$name.bak"
+        $source = Join-Path $stage $name
+        Unblock-File -LiteralPath $source
+        if ([IO.File]::Exists($target)) { [IO.File]::Replace($source, $target, $backup) }
+        else { [IO.File]::Move($source, $target) }
+        $changes.Add([pscustomobject]@{ Target = $target; Backup = $backup })
+    }
+    if ($null -eq $existing) {
+        $installAttempted = $true
+        & $wrapper install
+        if ($LASTEXITCODE -ne 0) { throw "WinSW install failed with exit code $LASTEXITCODE." }
+    }
+    else {
+        Set-Service -Name $ServiceId -DisplayName $ServiceName
+    }
+    $started = [datetime]::UtcNow
+    Start-Service -Name $ServiceId
+    (Get-Service -Name $ServiceId).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+    $heartbeat = $null
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        if ([IO.File]::Exists($statusFile)) {
+            $candidate = Get-Content -LiteralPath $statusFile -Raw | ConvertFrom-Json
+            if (([datetime]$candidate.PassStarted).ToUniversalTime() -ge $started) {
+                $heartbeat = $candidate
+                break
+            }
+        }
+        Start-Sleep -Seconds 1
+    }
+    if ($null -eq $heartbeat -or $heartbeat.Errors -ne 0 -or (Get-Service -Name $ServiceId).Status -ne 'Running') {
+        throw 'The service did not produce a fresh, error-free heartbeat.'
+    }
+    Write-Host "Service $ServiceId is running with profile $($config.Profile)."
 }
-
-if (-not $serviceReady) {
-    throw 'The service was installed but did not reach a validated running state.'
+catch {
+    $failure = $_
+    try {
+        if ($changes.Count -gt 0 -or $installAttempted) {
+            $current = Get-Service -Name $ServiceId -ErrorAction SilentlyContinue
+            if ($null -ne $current) {
+                Stop-Service -Name $ServiceId
+                $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+                if ($installAttempted) {
+                    & $wrapper uninstall
+                    if ($LASTEXITCODE -ne 0) { throw 'WinSW rollback uninstall failed.' }
+                }
+            }
+            foreach ($change in $changes) {
+                if ([IO.File]::Exists($change.Backup)) { [IO.File]::Replace($change.Backup, $change.Target, [NullString]::Value) }
+                else { [IO.File]::Delete($change.Target) }
+            }
+            if ($null -ne $existing) { Set-Service -Name $ServiceId -DisplayName $existing.DisplayName }
+        }
+        if ($wasRunning) { Start-Service -Name $ServiceId }
+    }
+    catch {
+        throw "Installation failed: $($failure.Exception.Message) Rollback failed: $($_.Exception.Message) Backups: $stage"
+    }
+    Get-ChildItem -LiteralPath $stage -File -Force | Remove-Item -Force
+    Remove-Item -LiteralPath $stage
+    throw $failure
 }
-
-$status = Get-Content -LiteralPath $StatusFile -Raw | ConvertFrom-Json
-
-Write-InstallStatus -Type 'Success' -Message 'Service is running and produced a status heartbeat.'
-Write-Host ("Service              : {0}" -f $ServiceName)
-Write-Host ("Service ID           : {0}" -f $ServiceId)
-Write-Host ("Run As               : LocalSystem")
-Write-Host ("Install Directory    : {0}" -f $InstallDirectory)
-Write-Host ("Last Pass            : {0}" -f $status.PassCompleted)
-Write-Host ("Last Successful Pass : {0}" -f $status.LastSuccessfulPass)
-Write-Host ("Loaded Users         : {0}" -f $status.LoadedUserCount)
-Write-Host ("Findings             : {0}" -f $status.Findings)
-Write-Host ("Corrections          : {0}" -f $status.Corrections)
-Write-Host ("Errors               : {0}" -f $status.Errors)
-Write-InstallStatus -Type 'Success' -Message 'Desktop Policy Guard service installation is complete.'
+Get-ChildItem -LiteralPath $stage -File -Force | Remove-Item -Force
+Remove-Item -LiteralPath $stage

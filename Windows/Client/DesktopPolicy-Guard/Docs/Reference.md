@@ -1,87 +1,19 @@
-# Configuration Reference
+# Configuration reference
 
-The tracked example is Config/config.example.json.
+| Property | Meaning |
+| --- | --- |
+| `SchemaVersion` | Current schema is 2. Missing version and version 1 are migrated on service install or refresh. |
+| `Profile` | `PhysicalWorkstation` or `CloudPC`. New installs default to `PhysicalWorkstation`. Pass `-Profile` to select a target explicitly. |
+| `CheckIntervalSeconds` | Other checks and heartbeat, 5–300 seconds. Edge uses a separate 300-second timer and runs immediately at startup. |
+| `CSClipLevel` | Expected client-to-server policy on Cloud PCs. Use `null` for observation or a value from 0 to 4 defined for the approved target. |
+| `RestoreLocalClipboardHistory` | Explicitly authorizes restoring `EnableClipboardHistory` for loaded user hives when the checked policy permits it. Default `false`. |
+| `MachineRegistry`, `UserRegistry` | Legacy custom DWORD watch entries are retained as observations. Values appear in local status and drift records, so use only approved registry values. |
+| `RemoveShortcuts`, `ShortcutNames` | Optional cleanup of named `.lnk` files in the Public Desktop. User desktop checks are audit-only. |
+| `LogMaxSizeMB`, `LogRetentionCount` | Text log rotation. The drift journal maintains a current and a previous file of approximately 5 MB each. |
+| `AppUpdates` | Default is disabled with `AllowList` mode. [WinGet maintenance](AppUpdate-Maintenance.md) |
 
-## Top-level settings
+Upgrades preserve existing profile, registry entries, unknown fields and maintenance options. An explicit installer profile or maintenance mode takes precedence over that saved option. Restart the service after editing configuration. Back up the existing configuration before upgrading.
 
-| Property | Type | Description |
-| --- | --- | --- |
-| CheckIntervalSeconds | integer | Delay between enforcement passes. Minimum 5 seconds. |
-| LogMaxSizeMB | integer | Maximum enforcement log size before rotation. |
-| LogRetentionCount | integer | Number of archived enforcement logs to retain. |
-| RemoveShortcuts | boolean | Enables or disables configured shortcut removal. |
-| ShortcutNames | array | Exact shortcut filenames to remove. |
-| MachineRegistry | array | Machine-level registry values to enforce. |
-| UserRegistry | array | Loaded-user registry values to enforce. |
+`Compliant` matches the expected DWORD. `NotConfigured` means a policy or RDP indicator is missing. `PolicyConflict` identifies a policy or RDP indicator that differs from the expected value. `PolicyRestricted` means a checked policy guards the local preference. `Observed` indicates a diagnostic without a target. `Drift`, `Remediated`, and `Error` represent an unmet expectation, a verified local write, and a failed observation or write. An error-free heartbeat means checks ran successfully and can still include policy conflicts.
 
-## MachineRegistry
-
-Each entry contains Path, Name, Type, and Value. Type currently supports DWord.
-
-Example:
-
-    Path  = HKLM:\SOFTWARE\Policies\Microsoft\Edge
-    Name  = SyncDisabled
-    Type  = DWord
-    Value = 0
-
-## UserRegistry
-
-User settings use a path relative to each loaded user hive.
-
-Example:
-
-    RelativePath = Software\Microsoft\Clipboard
-    Name         = EnableCloudClipboard
-    Type         = DWord
-    Value        = 1
-
-At runtime the engine writes to:
-
-    Registry::HKEY_USERS\SID\Software\Microsoft\Clipboard
-
-## Shortcut cleanup
-
-The tracked example ships with shortcut removal disabled and an empty ShortcutNames array. Enable it only after adding exact shortcut filenames and testing in audit-only mode.
-
-## Installed configuration
-
-The installer creates:
-
-    C:\ProgramData\DesktopPolicy-Guard\config.json
-
-An existing installed configuration is preserved on reinstall.
-
-## Process behavior
-
-Per-setting failures are logged and the enforcement loop continues. Fatal startup failures such as a missing or invalid configuration cause the PowerShell process to exit so WinSW can apply service recovery behavior.
-## AppUpdates
-
-| Property | Type | Description |
-| --- | --- | --- |
-| Enabled | boolean | Enables scheduled application maintenance. |
-| Mode | string | All or AllowList. |
-| IncludeUnknown | boolean | Includes packages whose installed version cannot be determined. |
-| ExcludedPackages | array | Package IDs to skip. In All mode these are maintained as WinGet pins. |
-| Packages | array | Package IDs targeted when Mode is AllowList. |
-
-Tracked defaults:
-
-    Enabled          = false
-    Mode             = All
-    IncludeUnknown   = false
-    ExcludedPackages = Microsoft.PowerShell
-    Packages         = empty
-
-The App Update Maintenance installer adds this section automatically when an existing installed configuration predates the feature.
-
-## App Update Maintenance task
-
-The updater runs in the installing administrator's user context rather than LocalSystem.
-
-Default task location:
-
-    \DesktopPolicy-Guard\App Update Maintenance
-
-The task folder, name, schedule, and install directory are parameters of Install-AppUpdateMaintenance.ps1.
-
+`fDisableClip` is checked separately at the host policy and RDP listener. The configured `CSClipLevel` expectation is checked in machine and loaded-user policy. Session policy can depend on the OS build, the most restrictive client and host configuration, and the Windows 365 connection settings. [Microsoft clipboard redirection reference](https://learn.microsoft.com/en-us/azure/virtual-desktop/clipboard-transfer-direction-data-types)

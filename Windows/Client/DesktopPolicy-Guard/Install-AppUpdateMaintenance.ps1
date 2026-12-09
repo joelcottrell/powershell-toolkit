@@ -69,7 +69,7 @@ param(
 
     [Parameter()]
     [ValidateSet('All', 'AllowList')]
-    [string]$Mode = 'All',
+    [string]$Mode = 'AllowList',
 
     [Parameter()]
     [switch]$StartNow
@@ -124,7 +124,7 @@ if (-not (Test-IsAdministrator)) {
 
 $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
 
-if ($null -eq $winget) {
+if ($Enable -and $null -eq $winget) {
     throw 'winget.exe was not found for the current user.'
 }
 
@@ -153,32 +153,23 @@ if (-not $PSCmdlet.ShouldProcess($TaskName, 'Install App Update Maintenance sche
     return
 }
 
-Copy-Item -LiteralPath $sourceScript -Destination $installedScript -Force
-Unblock-File -LiteralPath $installedScript -ErrorAction SilentlyContinue
-
-$installed = Get-Content -LiteralPath $installedConfig -Raw | ConvertFrom-Json
-$example = Get-Content -LiteralPath $exampleConfig -Raw | ConvertFrom-Json
-
-if ($null -eq $installed.AppUpdates) {
-    $installed | Add-Member -MemberType NoteProperty -Name AppUpdates -Value $example.AppUpdates
-}
-
-$installed.AppUpdates.Mode = $Mode
-
-if ($Enable) {
-    $installed.AppUpdates.Enabled = $true
-}
-
-$installed | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $installedConfig -Encoding UTF8
-
 Ensure-TaskSchedulerFolder -FolderPath $TaskPath
 
 $existing = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
 
 if ($null -ne $existing) {
     Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false
+    if ((Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName).State -eq 'Running') { throw 'The previous maintenance run has not stopped.' }
 }
+
+. (Join-Path $PSScriptRoot 'GuardConfiguration.ps1')
+$installed = ConvertTo-GuardConfiguration (Get-Content -LiteralPath $installedConfig -Raw | ConvertFrom-Json)
+if ($PSBoundParameters.ContainsKey('Mode')) { $installed.AppUpdates.Mode = $Mode }
+if ($Enable) { $installed.AppUpdates.Enabled = $true }
+if ($StartNow -and -not $installed.AppUpdates.Enabled) { throw 'Enable AppUpdates before starting maintenance.' }
+Copy-Item -LiteralPath $sourceScript -Destination $installedScript -Force
+Unblock-File -LiteralPath $installedScript -ErrorAction SilentlyContinue
+Write-GuardJson -Path $installedConfig -Value $installed
 
 $taskArguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -ConfigPath "{1}"' -f $installedScript, $installedConfig
 
@@ -199,7 +190,7 @@ Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -InputObject $def
 Write-Host "Installed task: $TaskPath$TaskName" -ForegroundColor Green
 Write-Host "Run as        : $userId"
 Write-Host "Daily at      : $DailyAt"
-Write-Host "Mode          : $Mode"
+Write-Host "Mode          : $($installed.AppUpdates.Mode)"
 Write-Host "Enabled       : $($installed.AppUpdates.Enabled)"
 
 if ($StartNow) {

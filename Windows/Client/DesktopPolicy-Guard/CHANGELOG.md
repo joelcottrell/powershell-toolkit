@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.0] - 2026-12-09
+
+- Added workstation and Cloud PC profiles, five-minute Edge policy checks, per-setting status and clipboard diagnostics.
+- Added drift history, Group Policy and MDM event metadata, and Windows Application events.
+- Made policy settings report-only and added opt-in restoration of the local Clipboard History preference.
+- Added schema migration, staged service refresh and rollback, custom service removal and fail-closed WinGet exclusion checks.
+- Repaired invalid duplicated source in the service installer and maintenance runner.
+
 All notable changes to this project are documented here.
 
 The format is based on Keep a Changelog and this project follows Semantic Versioning.

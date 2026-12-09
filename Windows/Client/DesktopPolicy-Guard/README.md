@@ -1,231 +1,41 @@
 # DesktopPolicy-Guard
 
-Windows workstation service for continuously enforcing selected machine and loaded-user registry settings without leaving an interactive PowerShell window open.
+DesktopPolicy-Guard checks Windows desktop settings from a WinSW service. Select `PhysicalWorkstation` for the RDP client or `CloudPC` for the Windows 365 session host. A separate optional task runs WinGet in the installing administrator's interactive session.
 
-The project is intended for cases where an approved local exception must remain in place even when centrally managed policy periodically changes the same setting.
+| Check | PhysicalWorkstation | CloudPC |
+| --- | --- | --- |
+| Edge Sync policy | Machine and loaded-user `SyncDisabled` every five minutes | Same |
+| Clipboard history and cloud clipboard | Windows policy, PolicyManager state and loaded-user preferences | Same |
+| RDP clipboard | Client `DisableClipboardRedirection` indicators | Host `fDisableClip`, client-to-server `CSClipLevel`, server-to-client `SCClipLevel`, and listener state |
 
-> The preferred long-term fix is to correct the authoritative GPO, Intune, or application-management policy. Use this tool only where a local exception is authorized.
+The Edge check reports whether policy permits sync. Check `edge://policy` for effective policy and `edge://settings/profiles/sync` for the signed-in profile's sync state. Policy registry checks cannot verify sign-in, account entitlement, service health, or actual synchronization. Edge policy changes belong in the authoritative management channel. [Microsoft Edge policy reference](https://learn.microsoft.com/deployedge/microsoft-edge-policies/syncdisabled)
 
----
+The only automatic registry repair is the loaded user's `EnableClipboardHistory` DWORD. It requires explicit configuration and stays blocked when the checked Windows policy or MDM state denies clipboard history. Setup defaults to reporting. See the [configuration reference](Docs/Reference.md) for migration and setting states.
 
-## Capabilities
+## Install and verify
 
-- Runs continuously as a Windows service under LocalSystem.
-- Uses WinSW as the service wrapper without committing a binary to the repository.
-- Enforces configured HKLM registry values.
-- Enumerates loaded user hives under HKEY_USERS and enforces configured per-user values.
-- Resolves loaded-user Desktop paths before optional shortcut cleanup.
-- Supports audit-only testing before installation.
-- Writes rotating logs and a JSON status heartbeat.
-- Keeps configuration separate from code.
-- Adds optional WinGet application maintenance as a separate short-lived scheduled task.
-- Supports WinGet upgrade-all and allow-list modes with exclusions.
-- Excludes Microsoft.PowerShell from automated WinGet updates by default.
+Use the [deployment instructions](Docs/Operational-Notes.md) for dry runs, a two-device pilot, acceptance checks, and rollback. The service uses 64-bit Windows PowerShell 5.1. The combined installer and optional WinGet maintenance use elevated PowerShell 7. The default root is `C:\ProgramData\DesktopPolicy-Guard`.
 
----
+```powershell
+.\Install-DesktopPolicyGuardService.ps1 -Profile PhysicalWorkstation -WhatIf
+.\Install-DesktopPolicyGuardService.ps1 -Profile CloudPC -WhatIf
+```
 
-## Project structure
+Select the matching command on each approved target and remove `-WhatIf` only for the approved pilot. Use the combined installer when the machine also needs app maintenance. [WinGet maintenance](Docs/AppUpdate-Maintenance.md)
 
-~~~text
-Windows/
-|-- Client/
-    |-- DesktopPolicy-Guard/
-        |-- Config/
-        |   |-- config.example.json
-        |-- Docs/
-        |   |-- AppUpdate-Maintenance.md
-        |   |-- Operational-Notes.md
-        |   |-- Reference.md
-        |-- Tests/
-        |   |-- DesktopPolicy-Guard.Tests.ps1
-        |-- Logs/
-        |   |-- .gitkeep
-        |-- Install-DesktopPolicyGuard.ps1
-        |-- Install-DesktopPolicyGuardService.ps1
-        |-- Start-DesktopPolicyGuard.ps1
-        |-- Remove-DesktopPolicyGuardService.ps1
-        |-- Test-DesktopPolicyGuard.ps1
-        |-- Install-AppUpdateMaintenance.ps1
-        |-- Start-AppUpdateMaintenance.ps1
-        |-- Remove-AppUpdateMaintenance.ps1
-        |-- Test-AppUpdateMaintenance.ps1
-        |-- README.md
-        |-- CHANGELOG.md
-        |-- .gitignore
-~~~
+`Status\status.json` is the service heartbeat. Each row includes scope, observed value and type, desired value, result and check time. `Logs\PolicyDrift.jsonl` records initial exceptions and later transitions. The Application log uses source `DesktopPolicyGuard`, event 1100. The heartbeat includes recent Group Policy and MDM event metadata captured on transitions. Logs collect setting values and policy metadata only. Clipboard contents are never read.
 
----
+## Test and remove
 
-## Install
-
-### Complete installation
-
-The recommended entry point installs or refreshes both components from an elevated PowerShell 7 session:
-
-~~~powershell
-.\Install-DesktopPolicyGuard.ps1 `
-    -EnableAppUpdates `
-    -StartAppUpdatesNow
-~~~
-
-Existing deployments can keep their current service ID, display name, install directory, and Task Scheduler folder by passing those values to the complete installer.
-
-### Policy service only
-
-Open Windows PowerShell as Administrator:
-
-~~~powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\Install-DesktopPolicyGuardService.ps1
-~~~
-
-For restricted networks:
-
-~~~powershell
-.\Install-DesktopPolicyGuardService.ps1 -WinSWSourcePath C:\Tools\WinSW-x64.exe
-~~~
-
-Preview installation:
-
-~~~powershell
-.\Install-DesktopPolicyGuardService.ps1 -WhatIf
-~~~
-
-## Audit before installation
-
-~~~powershell
-.\Test-DesktopPolicyGuard.ps1
-~~~
-
-The audit helper runs one pass with RunOnce and AuditOnly, so it does not change registry values or remove shortcuts.
-
-## App Update Maintenance
-
-The application updater is intentionally separate from the LocalSystem policy service. The WinGet CLI is not supported in LocalSystem context, so the updater runs as a short-lived scheduled task under the administrator account that installs it.
-
-Test WinGet first:
-
-~~~powershell
-winget --version
-winget source update
-winget upgrade
-~~~
-
-Then run the project audit:
-
-~~~powershell
-.\Test-AppUpdateMaintenance.ps1
-~~~
-
-Install daily maintenance from an elevated PowerShell 7 session:
-
-~~~powershell
-.\Install-AppUpdateMaintenance.ps1 -Enable -Mode All -StartNow
-~~~
-
-Use an existing Task Scheduler folder when desired:
-
-~~~powershell
-.\Install-AppUpdateMaintenance.ps1 `
-    -TaskPath '\IT-Automation\' `
-    -Enable `
-    -Mode All `
-    -StartNow
-~~~
-
-The task launches hidden, performs maintenance, writes a report, and exits. It does not leave a persistent PowerShell or Windows Terminal window running.
-
-All mode uses winget upgrade --all. Package IDs in ExcludedPackages are pinned first so WinGet skips them. AllowList mode updates only IDs listed in Packages.
-
-Microsoft.PowerShell is excluded in the tracked example because WinGet can report a newer release while refusing an in-place upgrade when installer technologies differ.
-
----
-## Configuration
-
-The tracked example is Config/config.example.json. Copy it to Config/config.json for a working repository-local configuration. Config/config.json is ignored by git.
-
-Shortcut deletion and App Update Maintenance are disabled by default. The App Update Maintenance installer adds the AppUpdates section automatically when upgrading an older installed configuration.
-
-## Installed layout
-
-~~~text
-C:\ProgramData\DesktopPolicy-Guard\
-|-- DesktopPolicyGuard.exe
-|-- DesktopPolicyGuard.xml
-|-- Start-DesktopPolicyGuard.ps1
-|-- Start-AppUpdateMaintenance.ps1
-|-- config.json
-|-- Logs\
-|   |-- AppUpdateMaintenance\
-|-- Status\
-    |-- status.json
-~~~
-
-The WinSW executable is downloaded at install time and is not stored in this repository.
-
-## Verify
-
-~~~powershell
-Get-Service DesktopPolicyGuard
-Get-Content 'C:\ProgramData\DesktopPolicy-Guard\Status\status.json' -Raw
-Get-Content 'C:\ProgramData\DesktopPolicy-Guard\Logs\DesktopPolicyGuard.log' -Tail 50
-~~~
-
-## Remove
-
-~~~powershell
-.\Remove-DesktopPolicyGuardService.ps1
-~~~
-
-To also delete installed files and runtime data:
-
-~~~powershell
-.\Remove-DesktopPolicyGuardService.ps1 -RemoveInstalledFiles
-~~~
-
-## Safety features
-
-- AuditOnly reports drift without modifying state.
-- RunOnce supports controlled one-pass validation.
-- The installer supports WhatIf.
-- Existing installed config.json is preserved on reinstall.
-- Shortcut deletion is disabled in the tracked example configuration.
-- No WinSW executable is committed to the repository.
-- Registry writes are verified after enforcement.
-- App Update Maintenance has a separate audit-only mode.
-- App updates are disabled in the tracked example configuration.
-- Microsoft.PowerShell is excluded from automated app updates by default.
-- The app maintenance task uses StartWhenAvailable and a four-hour execution limit.
-
-## Scope notes
-
-This project deliberately does not change GPO, Intune, or Edge-management configuration; determine which central policy is responsible for drift; load offline user hives; guarantee access to network-redirected Desktop folders; store credentials or tenant-specific identifiers; or bundle executable binaries.
-
-Only currently loaded user hives are processed.
-
-WinGet package behavior is controlled by each package manifest and installer. Test important applications individually before enabling broad unattended updates.
-
-## Testing
-
-~~~powershell
+```powershell
 Invoke-Pester .\Tests\DesktopPolicy-Guard.Tests.ps1
-~~~
+.\Test-DesktopPolicyGuard.ps1
+.\Remove-AppUpdateMaintenance.ps1 -WhatIf
+.\Remove-DesktopPolicyGuardService.ps1 -WhatIf
+```
 
-## Documentation
-
-- [App Update Maintenance](./Docs/AppUpdate-Maintenance.md)
-- [Operational Notes](./Docs/Operational-Notes.md)
-- [Configuration Reference](./Docs/Reference.md)
-- [Changelog](./CHANGELOG.md)
+After installation, the guard test writes a separate `Status\audit-status.json`. Run the maintenance uninstaller before the service uninstaller if the task was installed. Supply the original service ID, task identity and install directory if customized. The removal scripts preserve configuration and logs. The app maintenance uninstaller preserves existing WinGet pins.
 
 ## Author
 
-**Joel Cottrell** - [github.com/joelcottrell](https://github.com/joelcottrell)
-
-## License
-
-See [LICENSE](../../../LICENSE).
-
----
-
-> Always test in a non-production environment first.
+Joel Cottrell. See the repository license and [changelog](CHANGELOG.md).
