@@ -1,0 +1,22 @@
+{
+  "CheckIntervalSeconds": 15,
+  "LogMaxSizeMB": 5,
+  "LogRetentionCount": 10,
+  "RemoveShortcuts": false,
+  "ShortcutNames": [],
+  "MachineRegistry": [],
+  "UserRegistry": [],
+  "AppUpdates": {
+    "Enabled": false,
+    "Mode": "AllowList",
+    "IncludeUnknown": false,
+    "ExcludedPackages": [
+      "Microsoft.PowerShell"
+    ],
+    "Packages": []
+  },
+  "SchemaVersion": 2,
+  "Profile": "PhysicalWorkstation",
+  "RestoreLocalClipboardHistory": false,
+  "CSClipLevel": null
+}
